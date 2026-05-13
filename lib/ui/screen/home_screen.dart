@@ -1,12 +1,12 @@
-import 'dart:ffi';
-
 import 'package:flutter/material.dart';
 import 'package:expense_tracker/models/transaction_model.dart';
+import '../../local_db/transaction_database.dart';
 import '../../utils/app_colors.dart';
 import '../../utils/asset_path.dart';
 import '../../utils/constants.dart';
 import '../widgets/transaction_item_widget.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:intl/intl.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -18,11 +18,11 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreen extends State<HomeScreen> {
-  var income = 500.0;
+  var income = 0.0;
   var expense = 0.0;
   var due = 0.0;
   var loan = 0.0;
-  var balance = 500.0;
+  var balance = 0.0;
 
   final List<_TabItem> tabs = [
     _TabItem(
@@ -43,55 +43,58 @@ class _HomeScreen extends State<HomeScreen> {
     ),
   ];
 
-  List<TransactionModel> transactionsList = [
-    TransactionModel(
-      id: 1,
-      category: "Income",
-      categoryItem: "Salary",
-      amount: 2500.00,
-      description: "Monthly paycheck",
-      date: "2026-04-28",
-      time: "09:00 AM",
-    ),
-    TransactionModel(
-      id: 2,
-      category: "Expense",
-      categoryItem: "Groceries",
-      amount: 85.50,
-      description: "Weekly supply",
-      date: "2026-04-29",
-      time: "05:30 PM",
-    ),
-    TransactionModel(
-      id: 3,
-      category: "Expense",
-      categoryItem: "Transport",
-      amount: 12.00,
-      description: "Uber to office",
-      date: "2026-04-30",
-      time: "08:15 AM",
-    ),
-    TransactionModel(
-      id: 4,
-      category: "Loan",
-      categoryItem: "Car Loan",
-      amount: 400.00,
-      description: "Monthly installment",
-      date: "2026-04-30",
-      time: "10:00 AM",
-    ),
-    TransactionModel(
-      id: 5,
-      category: "Due",
-      categoryItem: "Electricity Bill",
-      amount: 120.00,
-      description: "Pending payment",
-      date: "2026-05-01",
-      time: "11:00 AM",
-    ),
-  ];
-
+  List<TransactionModel> transactionsList = [];
   List<String> categoryItemList = [];
+
+
+  Future<void> refreshTransactions() async {
+    transactionsList = await TransactionDatabase.getAllTransactions();
+
+    income = 0;
+    expense = 0;
+    due = 0;
+    loan = 0;
+
+    for (var item in transactionsList) {
+      switch (item.category) {
+        case "Income":
+          income += item.amount;
+          break;
+
+        case "Expense":
+          expense += item.amount;
+          break;
+
+        case "Due":
+          due += item.amount;
+          break;
+
+        case "Loan":
+          loan += item.amount;
+          break;
+      }
+    }
+
+    balance = income - expense - loan + due;
+
+    setState(() {});
+  }
+
+  Future<void> insertTransaction(TransactionModel transactionModel) async {
+    await TransactionDatabase.insertTransaction(transactionModel);
+    refreshTransactions();
+  }
+
+  Future<void> deleteTransaction(int id) async {
+    await TransactionDatabase.deleteTransaction(id);
+    refreshTransactions();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    refreshTransactions();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -330,8 +333,39 @@ class _HomeScreen extends State<HomeScreen> {
               child: ListView.builder(
                 itemCount: transactionsList.length,
                 itemBuilder: (context, index) {
-                  return TransactionItemWidget(
-                    transactionModel: transactionsList[index],
+                  final transaction = transactionsList[index];
+
+                  return Dismissible(
+                    key: Key(transaction.id.toString()),
+
+                    // 2. The background shows when swiping (usually red for delete)
+                    direction: DismissDirection.endToStart, // Only right-to-left
+                    background: Container(
+                      color: Colors.red,
+                      alignment: Alignment.centerRight,
+                      padding: const EdgeInsets.symmetric(horizontal: 20),
+                      child: Icon(Icons.delete, color: Colors.white,),
+                    ),
+
+                    // 3. Logic to handle the deletion
+                    onDismissed: (direction) {
+                      // Remove from the list (Local State)
+                      setState(() {
+                        transactionsList.removeAt(index);
+                      });
+
+                      // Delete from Database (Asynchronous)
+                      deleteTransaction(transaction.id!);
+
+                      // Optional: Show a snackbar
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text("${transaction.categoryItem} deleted")),
+                      );
+                    },
+
+                    child: TransactionItemWidget(
+                      transactionModel: transaction,
+                    ),
                   );
                 },
               ),
@@ -350,16 +384,17 @@ class _HomeScreen extends State<HomeScreen> {
     );
   }
 
+  // BottomSheet Section
+  TransactionType selectedType = TransactionType.expense;
+  TextEditingController amountTextEditing = TextEditingController();
+  TextEditingController descriptionTextEditing = TextEditingController();
+
+  var selectedCategory;
+  var selectedCategoryItem;
+  var amount = 0.0;
+  var description = '';
+
   void bottomSheet(BuildContext context) {
-    TransactionType selectedType = TransactionType.expense;
-
-    TextEditingController amountTextEditing = TextEditingController();
-    TextEditingController descriptionTextEditing = TextEditingController();
-
-    var selectedCategory;
-    var selectedCategoryItem;
-    var amount = 0.0;
-    var description = '';
 
     categoryItemList = expenseTypeList;
 
@@ -874,7 +909,8 @@ class _HomeScreen extends State<HomeScreen> {
                             Expanded(
                               child: ElevatedButton.icon(
                                 onPressed: () {
-                                  //
+                                  handleSave();
+                                  Navigator.pop(context);
                                 },
                                 icon: Icon(Icons.save, color: Color(0xFF99A1AF)),
                                 label: Text(
@@ -905,6 +941,47 @@ class _HomeScreen extends State<HomeScreen> {
         );
       },
     );
+  }
+
+  void handleSave() {
+    String currentDate = "";
+    String currentTime = "";
+
+    DateTime now = DateTime.now();
+    // Format: 2026-05-13
+    currentDate = DateFormat('yyyy-MM-dd').format(now);
+    // Format: 05:45 PM
+    currentTime = DateFormat('hh:mm a').format(now);
+
+    if (amountTextEditing.text.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("Please enter an amount"),
+        ),
+      );
+      return;
+    }
+    else if (selectedCategoryItem == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("Please select a category"),
+        ),
+      );
+      return;
+    }
+    else {
+      TransactionModel transactionModel = TransactionModel(
+        category: selectedCategory,
+        categoryItem: selectedCategoryItem,
+        amount: amount,
+        description: description,
+        date: currentDate,
+        time: currentTime,
+      );
+
+      insertTransaction(transactionModel);
+    }
+
   }
 }
 
